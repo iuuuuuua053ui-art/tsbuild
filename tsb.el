@@ -1,0 +1,70 @@
+;;; tsb.el --- tsbuild: Emacs-only APK toolchain, zip writer (step 2)  -*- lexical-binding: t; -*-
+;;; last modified: 20261221 1436
+
+(defvar tsb-dir (file-name-directory (or load-file-name buffer-file-name)))
+
+(defun tsb-crc32 (s)
+  (let ((crc #xFFFFFFFF))
+    (dolist (b (append s nil))
+      (setq crc (logxor crc b))
+      (dotimes (_ 8)
+        (setq crc (if (= 1 (logand crc 1))
+                      (logxor (ash crc -1) #xEDB88320)
+                    (ash crc -1)))))
+    (logxor crc #xFFFFFFFF)))
+
+(defun tsb--le (n bytes)
+  (let (r)
+    (dotimes (i bytes) (push (logand (ash n (* -8 i)) 255) r))
+    (apply #'unibyte-string (nreverse r))))
+
+(defun tsb--bin (s)
+  (if (multibyte-string-p s) (encode-coding-string s 'utf-8) s))
+
+(defun tsb-zip (entries)
+  "ENTRIES is a list of (NAME . DATA). Returns a unibyte zip string, stored entries only."
+  (let ((out "") (cd "") (off 0))
+    (dolist (e entries)
+      (let* ((name (tsb--bin (car e)))
+             (data (tsb--bin (cdr e)))
+             (crc (tsb-crc32 data))
+             (size (length data))
+             (local (concat (tsb--le #x04034b50 4) (tsb--le 20 2) (tsb--le 0 2) (tsb--le 0 2)
+                            (tsb--le 0 2) (tsb--le 33 2) (tsb--le crc 4) (tsb--le size 4)
+                            (tsb--le size 4) (tsb--le (length name) 2) (tsb--le 0 2)
+                            name data)))
+        (setq cd (concat cd (tsb--le #x02014b50 4) (tsb--le 20 2) (tsb--le 20 2) (tsb--le 0 2)
+                         (tsb--le 0 2) (tsb--le 0 2) (tsb--le 33 2) (tsb--le crc 4)
+                         (tsb--le size 4) (tsb--le size 4) (tsb--le (length name) 2)
+                         (tsb--le 0 2) (tsb--le 0 2) (tsb--le 0 2) (tsb--le 0 2)
+                         (tsb--le 0 4) (tsb--le off 4) name))
+        (setq out (concat out local))
+        (setq off (+ off (length local)))))
+    (concat out cd (tsb--le #x06054b50 4) (tsb--le 0 2) (tsb--le 0 2)
+            (tsb--le (length entries) 2) (tsb--le (length entries) 2)
+            (tsb--le (length cd) 4) (tsb--le off 4) (tsb--le 0 2))))
+
+(defun tsb-write-file (path str)
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert str)
+    (let ((coding-system-for-write 'binary))
+      (write-region (point-min) (point-max) path nil 'silent))))
+
+(defun tsb-selftest ()
+  "Build test.zip in the project folder and check it with /system/bin/unzip."
+  (interactive)
+  (message "tsb: building test.zip ...")
+  (let ((zip (expand-file-name "test.zip" tsb-dir)))
+    (tsb-write-file zip (tsb-zip '(("a.txt" . "hello\n") ("d/b.txt" . "world\n"))))
+    (switch-to-buffer (get-buffer-create "*tsb*"))
+    (erase-buffer)
+    (insert "--- start\n")
+    (insert (format "crc 123456789 = %x (expect cbf43926)\n" (tsb-crc32 "123456789")))
+    (message "tsb: running unzip -t ...")
+    (call-process "/system/bin/unzip" nil t nil "-t" zip)
+    (call-process "/system/bin/unzip" nil t nil "-p" zip "a.txt" "d/b.txt")
+    (insert "--- done\n")
+    (message "tsb: selftest done")))
+
+(provide 'tsb)
